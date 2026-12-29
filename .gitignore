@@ -1,0 +1,8 @@
+__pycache__/
+.venv/
+build/
+weights/
+*.key
+*.lock
+*.sqlite*
+*.pkg

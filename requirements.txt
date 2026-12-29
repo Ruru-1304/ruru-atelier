@@ -1,0 +1,3 @@
+numpy>=1.26
+pillow>=10
+# for photos: ruru-photo-search, see README.md

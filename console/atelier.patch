@@ -1,0 +1,1002 @@
+diff --git a/build_chat.py b/build_chat.py
+index 717c898..5b7a1fa 100644
+--- a/build_chat.py
++++ b/build_chat.py
+@@ -62,6 +62,9 @@ if "--test" in sys.argv:
+     REMOTE = "/data/pkg/Garlic-LLM-test.pkg"
+     if B27:   # (its own test title, so the 9B's test app stays installed)
+         TITLE_ID, SUFFIX, REMOTE = "PSAI00029", "29", "/data/pkg/Garlic-LLM-27B-test.pkg"
++ATELIER = "--atelier" in sys.argv   # (Ruru) the workshop: no voice, pictures, the PC's own GPU programs on port 8081
++if ATELIER:
++    TITLE, TITLE_ID, SUFFIX, REMOTE = "Ruru Atelier", "PSAI00019", "19", "/data/pkg/Ruru-Atelier.pkg"
+ FULL = "--full" in sys.argv
+ # Flexible memory declared in the program (MiB), or None for the kernel's defaults (448 MiB flexible, no extended
+ # memory). The 9B keeps the 448 MiB it always had: the dictation's weights (Parakeet or Nemotron, ~339 MiB), which
+@@ -130,6 +133,8 @@ def compile_all(b27=B27, flex=FLEX_MIB, lean="--no-lean" not in sys.argv, objdir
+     jobs = []
+     for src in SOURCES:
+         model = ["-DGARLIC_4B"] if "--4b" in sys.argv else ["-DGARLIC_27B"] if b27 else []
++        if ATELIER:
++            model.append("-DRURU_ATELIER")
+         if b27 and lean:
+             model.append("-DGARLIC_LEAN")
+         if flex:
+diff --git a/chat/api.c b/chat/api.c
+index d58cef9..51764a7 100644
+--- a/chat/api.c
++++ b/chat/api.c
+@@ -156,6 +156,14 @@ static void reply_json_error(int fd, int status, const char* reason, const char*
+     reply_json_error_retry(fd, status, reason, message, type, code, 5);
+ }
+ 
++int api_waiting(void) {   // (atelier) requests nobody answers yet
++    scePthreadMutexLock(&api_mu);
++    int n = 0;
++    for (ApiJob* j = queue_head; j; j = j->next) n++;
++    scePthreadMutexUnlock(&api_mu);
++    return n;
++}
++
+ // The app is about to restart with the other model: the answer to a request for it, and to those still waiting
+ static void reply_switching(int fd, const char* message) {
+     reply_json_error_retry(fd, 503, "Service Unavailable", message, "server_error", "model_loading", switch_secs);
+diff --git a/chat/api.h b/chat/api.h
+index 004c360..2ecfaec 100644
+--- a/chat/api.h
++++ b/chat/api.h
+@@ -29,6 +29,7 @@ const char* api_address(void);
+ // being answered included; more get 503). The server thread does not wait for them: it goes on answering other
+ // connections (/v1/models, /health) while the model writes a reply.
+ ApiJob* api_take(void);
++int api_waiting(void);   // (atelier) requests nobody answers yet
+ void api_done(ApiJob* job);
+ // Writes all n bytes to fd. Returns 0, or -1 if the client went away.
+ int api_send(int fd, const char* p, size_t n);
+diff --git a/chat/api_run.inc b/chat/api_run.inc
+index a5fe56b..3e45591 100644
+--- a/chat/api_run.inc
++++ b/chat/api_run.inc
+@@ -191,6 +191,8 @@ static int api_encode_text(uint32_t* ids, int n, int max, const char* text) {
+             const char* hit = strstr(p, tags[k].tag);
+             if (hit && (!best || hit < best)) best = hit, bk = k;
+         }
++        const char* img = strstr(p, "<|ruru_image:");   // (Ruru) a picture's place: <|ruru_image:number|>
++        if (img && (!best || img < best)) best = img, bk = 4;
+         if (!best) {
+             n = encode_into(ids, n, max, p);
+             break;
+@@ -204,6 +206,19 @@ static int api_encode_text(uint32_t* ids, int n, int max, const char* text) {
+             }
+             n = encode_into(ids, n, max, span.p);
+         }
++        if (bk == 4) {
++            uint32_t number = (uint32_t)atoi(best + 13) & 0x3FFF;
++            int k = engine_image_size(number);
++            if (k && n + k + 2 <= max) {
++                ids[n++] = IM_START + 8;   // <|vision_start|>
++                for (int j = 0; j < k; j++) ids[n++] = IMG_TOK | number << 16 | (uint32_t)j;
++                ids[n++] = IM_START + 9;   // <|vision_end|>
++            } else if (k) n = max;         // (too long: refused as any other prompt)
++            p = strstr(best, "|>");
++            if (!p) break;
++            p += 2;
++            continue;
++        }
+         if (n < max) ids[n++] = IM_START + tags[bk].off;
+         p = best + tags[bk].len;
+     }
+@@ -1128,6 +1143,7 @@ static void api_job(ApiJob* job) {
+     long long created = (long long)time(NULL);
+     int fd = job->fd, cached = 0;
+     double tp = now();
++    engine_image_rope(&eng, api_ids, (uint32_t)n, (uint32_t)(cr.max_tokens + (think ? think_budget : 0) + 128));
+     int read = api_read_prompt(fd, n, head, tool_turn, think ? THINK_T : (float)cr.temperature, &cached);
+ #ifdef GARLIC_27B
+     seed++;   // (the prompt's seed, api_read)
+diff --git a/chat/atelier.c b/chat/atelier.c
+new file mode 100644
+index 0000000..030496b
+--- /dev/null
++++ b/chat/atelier.c
+@@ -0,0 +1,262 @@
++// (Ruru atelier) See atelier.h. A thread per connection (CLIENTS at most), any number of requests on it, one at a time.
++// A request: Head, then n bytes. A reply: Tail, then n bytes. The GPU is used by the main loop only (atelier_tick).
++#include "atelier.h"
++#ifdef RURU_ATELIER
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <orbis/Net.h>
++#include <orbis/libkernel.h>
++#include <emmintrin.h>
++#include "ui.h"
++
++void say(const char* fmt, ...);
++enum { INFO, WRITE, READ, RUN, LOAD, SAVE, EXEC, IMAGE, ZONE };
++typedef struct { char key[16]; uint32_t op, n; uint64_t a, b, c; } Head;
++typedef struct { int32_t status; uint32_t n; uint64_t value; } Tail;
++
++static Engine* g;
++static uint64_t base, size;
++static char key[16], path[256], exec_path[256];
++static volatile int want, done;       // a submission waits for the main loop / it has run
++static uint32_t* words;
++static uint32_t n_words;
++static int result;
++static uint8_t* bounce;
++#define BOUNCE (1u << 20)
++
++static int inside(uint64_t a, uint64_t n) { return a >= base && n <= size && a - base <= size - n; }
++
++// Named parts of the memory. The table is the program's own, out of reach of what runs on the GPU. A sealed zone (weights)
++// refuses WRITE and LOAD until it is freed; what a GPU program does cannot be stopped, so its user checks `hash`.
++enum { FIND, MAKE, SEAL, FREE, LIST };
++#define ZONES 24
++#define ZONE_ALIGN 0x10000ull
++typedef struct { char name[32]; uint64_t at, size, hash, used; uint32_t sealed, uses; } Zone;
++static Zone zones[ZONES];
++static uint64_t zone_clock;
++
++static Zone* zone_named(const char* name) {
++    for (int i = 0; i < ZONES; i++)
++        if (zones[i].size && !strncmp(zones[i].name, name, 31)) return &zones[i];
++    return NULL;
++}
++
++static int sealed(uint64_t a, uint64_t n) {
++    for (int i = 0; i < ZONES; i++)
++        if (zones[i].size && zones[i].sealed && a < zones[i].at + zones[i].size && zones[i].at < a + n) return 1;
++    return 0;
++}
++
++static int zone_op(const Head* h, uint64_t* value) {   // a: FIND.., b: size or hash
++    Zone* z = zone_named(path);
++    if (h->a == LIST) return 0;
++    if (!path[0] || strlen(path) > 31) return -2;
++    if (h->a == MAKE) {
++        // "t." (an engine's workspace, long-lived) from the top down, the rest (weights, that come and go) from the bottom up
++        int top = !strncmp(path, "t.", 2);
++        uint64_t n = (h->b + ZONE_ALIGN - 1) & ~(ZONE_ALIGN - 1), at = (base + ZONE_ALIGN - 1) & ~(ZONE_ALIGN - 1);
++        if (z || !h->b || h->b > size || n > size - ZONE_ALIGN) return z || !h->b || h->b > size ? -5 : -6;
++        if (top) at = (base + size - n) & ~(ZONE_ALIGN - 1);
++        for (int i = 0; i < ZONES; i++)   // past every zone that is in the way, until none is
++            if (zones[i].size && at < zones[i].at + zones[i].size && zones[i].at < at + n) {
++                if (top && zones[i].at < base + n) return -6;
++                at = top ? zones[i].at - n : zones[i].at + zones[i].size, i = -1;
++            }
++        for (int i = 0; i < ZONES && !z; i++)
++            if (!zones[i].size) z = &zones[i];
++        if (!z || !inside(at, n)) return -6;
++        memset(z, 0, sizeof(*z));
++        strcpy(z->name, path);
++        z->at = at, z->size = n;
++    }
++    if (!z) return -7;
++    if (h->a == SEAL) z->hash = h->b, z->sealed = 1;
++    z->used = ++zone_clock, z->uses++;
++    *value = z->at;
++    if (h->a == FREE) memset(z, 0, sizeof(*z));
++    return 0;
++}
++
++static int all(int fd, void* p, size_t n, int out) {
++    char* c = p;
++    while (n) {
++        int r = out ? sceNetSend(fd, c, n, 0) : sceNetRecv(fd, c, n, 0);
++        if (r <= 0) return -1;
++        c += r, n -= (size_t)r;
++    }
++    return 0;
++}
++
++static void from_gpu(uint8_t* dst, uint64_t src, size_t n) {   // (write-combined memory: read whole lines)
++    size_t i = 0;
++    if (!(src & 15) && !((uintptr_t)dst & 15)) {
++        __asm__ volatile("mfence" ::: "memory");
++        for (; i + 16 <= n; i += 16) {
++            __m128i v;
++            __asm__ volatile("movntdqa %1, %0" : "=x"(v) : "m"(*(const __m128i*)(uintptr_t)(src + i)));
++            _mm_store_si128((__m128i*)(dst + i), v);
++        }
++    }
++    memcpy(dst + i, (const void*)(uintptr_t)(src + i), n - i);
++}
++
++static int file(const Head* h, uint64_t* moved) {   // the disk <-> GPU memory; only this project's folder is written
++    int out = h->op == SAVE;
++    if (strstr(path, "..") || (strncmp(path, "/data/ruru/", 11) && (out || strncmp(path, "/app0/", 6))) || !inside(h->a, h->b)) return -2;
++    if (!out && sealed(h->a, h->b)) return -5;
++    int f = open(path, out ? O_WRONLY | O_CREAT | O_TRUNC : O_RDONLY, 0666);
++    if (f < 0) return -3;
++    if (!out && lseek(f, (off_t)h->c, SEEK_SET) < 0) h = NULL;
++    for (*moved = 0; h && *moved < h->b;) {
++        size_t k = h->b - *moved < BOUNCE ? h->b - *moved : BOUNCE;
++        if (out) from_gpu(bounce, h->a + *moved, k);
++        ssize_t r = out ? write(f, bounce, k) : read(f, bounce, k);
++        if (r <= 0) break;
++        if (!out) memcpy((void*)(uintptr_t)(h->a + *moved), bounce, (size_t)r);
++        *moved += (uint64_t)r;
++    }
++    close(f);
++    return h && *moved == h->b ? 0 : -4;
++}
++
++static int serve(int fd, Head h) {   // one request; -1 ends the connection
++    int bad = 0;
++    for (int i = 0; i < 16; i++) bad |= h.key[i] ^ key[i];
++    if (bad) {
++        return -1;
++    }
++    Tail t = {0, 0, 0};
++    if (h.op == WRITE) {
++        if (!inside(h.a, h.n) || sealed(h.a, h.n)) return -1;
++        for (uint32_t at = 0, k; at < h.n; at += k) {
++            k = h.n - at < BOUNCE ? h.n - at : BOUNCE;
++            if (all(fd, bounce, k, 0)) return -1;
++            memcpy((void*)(uintptr_t)(h.a + at), bounce, k);
++        }
++        __asm__ volatile("sfence" ::: "memory");
++    } else if (h.op == RUN) {
++        if (!h.n || h.n & 3 || h.n > (3u << 20) || !(words = malloc(h.n))) return -1;
++        if (all(fd, words, h.n, 0)) {
++            free(words);
++            return -1;
++        }
++        n_words = h.n / 4, done = 0;
++        __asm__ volatile("mfence" ::: "memory");
++        want = 1;
++        while (!done) sceKernelUsleep(100);
++        free(words);
++        t.status = result, t.value = (uint64_t)(g->last_gpu_seconds * 1e9);
++    } else {
++        if (h.n >= sizeof(path)) return -1;
++        if (all(fd, path, h.n, 0)) return -1;
++        path[h.n] = 0;
++        if (h.op == INFO) t.value = base, t.n = 8 + sizeof(g->init_state);
++        else if (h.op == READ) {
++            if (!inside(h.a, h.b) || h.b > (1u << 30)) t.status = -2;
++            else t.n = (uint32_t)h.b;
++        } else if (h.op == LOAD || h.op == SAVE) t.status = file(&h, &t.value);
++        else if (h.op == ZONE) t.status = zone_op(&h, &t.value), t.n = sizeof(zones);
++        else if (h.op == EXEC) memcpy(exec_path, path, sizeof(path));
++        else if (h.op == IMAGE) {   // c: the picture's number; b: rows << 32 | columns; a: its embeddings (fp32)
++            uint32_t gh = (uint32_t)(h.b >> 32), gw = (uint32_t)h.b;
++            if (!gh || !gw || gh > 256 || gw > 256 || h.c > 0x3FFF || !inside(h.a, (uint64_t)gh * gw * g->hidden * 4)) t.status = -2;
++            else engine_image_set((uint32_t)h.c, h.a, gh, gw);
++        } else t.status = -1;
++    }
++    if (all(fd, &t, sizeof(t), 1)) return -1;
++    if (h.op == INFO) return all(fd, &size, 8, 1) || all(fd, g->init_state, sizeof(g->init_state), 1) ? -1 : 0;
++    if (h.op == ZONE) return all(fd, zones, sizeof(zones), 1);
++    for (uint32_t at = 0, k; h.op == READ && at < t.n; at += k) {
++        k = t.n - at < BOUNCE ? t.n - at : BOUNCE;
++        from_gpu(bounce, h.a + at, k);
++        if (all(fd, bounce, k, 1)) return -1;
++    }
++    return 0;
++}
++
++typedef struct { uint8_t len, family; uint16_t port; uint32_t addr; char zero[8]; } Addr;
++
++#define CLIENTS 6
++// One request at a time, from its body to its reply: they share path, bounce and the GPU. Served in the order they come
++// (the system's mutex is not fair: a client that asks without a pause kept all the others out).
++static volatile uint32_t ticket, serving;
++static volatile int clients;
++
++static void* client(void* arg) {
++    int fd = (int)(intptr_t)arg;
++    Head h;
++    for (int go = 1; go && !all(fd, &h, sizeof(h), 0);) {
++        uint32_t mine = __sync_fetch_and_add(&ticket, 1);
++        while (serving != mine) sceKernelUsleep(50);
++        go = !serve(fd, h);
++        __sync_fetch_and_add(&serving, 1);
++    }
++    sceNetSocketClose(fd);
++    __sync_fetch_and_sub(&clients, 1);
++    return NULL;
++}
++
++static void* thread(void* unused) {
++    (void)unused;
++    int one = 1, s = sceNetSocket("atelier", ORBIS_NET_AF_INET, ORBIS_NET_SOCK_STREAM, 6);
++    sceNetSetsockopt(s, 0xffff, 0x0004, &one, sizeof(one));
++    sceNetSetsockopt(s, 0xffff, 0x0800, &one, sizeof(one));
++    Addr a = {sizeof(a), ORBIS_NET_AF_INET, sceNetHtons(8081), 0, {0}};
++    if (s < 0 || sceNetBind(s, (const OrbisNetSockaddr*)&a, sizeof(a)) || sceNetListen(s, 2)) {
++        say("atelier: port 8081 not opened");
++        return NULL;
++    }
++    OrbisPthreadAttr small;
++    scePthreadAttrInit(&small);
++    scePthreadAttrSetstacksize(&small, 128 << 10);
++    say("atelier: port 8081, %u MiB of GPU memory at %p", (unsigned)(size >> 20), (void*)(uintptr_t)base);
++    for (;;) {
++        Addr peer;
++        OrbisNetSocklen_t l = sizeof(peer);
++        int fd = sceNetAccept(s, (OrbisNetSockaddr*)&peer, &l), wait_us = 60000000;   // (a client that went silent gives the place up; ours connects again)
++        if (fd < 0) {
++            sceKernelUsleep(100000);
++            continue;
++        }
++        sceNetSetsockopt(fd, 6, 1, &one, sizeof(one));   // TCP_NODELAY
++        sceNetSetsockopt(fd, 0xffff, 0x1006, &wait_us, sizeof(wait_us));
++        OrbisPthread th;
++        if (__sync_fetch_and_add(&clients, 1) >= CLIENTS || scePthreadCreate(&th, &small, client, (void*)(intptr_t)fd, "atelier client")) {
++            __sync_fetch_and_sub(&clients, 1);
++            sceNetSocketClose(fd);
++        } else scePthreadDetach(th);
++    }
++    return NULL;
++}
++
++int atelier_start(Engine* e, uint64_t b, uint64_t s) {
++    g = e, base = b, size = s;
++    int f = open("/data/ruru/cle.txt", O_RDONLY);
++    int k = f >= 0 ? (int)read(f, key, 16) : 0;
++    if (f >= 0) close(f);
++    if (k != 16 || !(bounce = malloc(BOUNCE))) {
++        say("atelier: no 16-character key in /data/ruru/cle.txt: the port stays closed");
++        return -1;
++    }
++    OrbisPthread th;
++    OrbisPthreadAttr attr;
++    scePthreadAttrInit(&attr);
++    scePthreadAttrSetstacksize(&attr, 256 << 10);
++    return scePthreadCreate(&th, &attr, thread, NULL, "atelier");
++}
++
++int atelier_tick(void) {
++    if (!want) return 0;
++    want = 0;
++    result = engine_run_words(g, words, n_words);
++    if (result) say("atelier: %s", g->error);
++    __asm__ volatile("mfence" ::: "memory");
++    done = 1;
++    return 1;
++}
++
++const char* atelier_exec(void) { return exec_path[0] ? exec_path : NULL; }
++#endif
+diff --git a/chat/atelier.h b/chat/atelier.h
+new file mode 100644
+index 0000000..9d4612a
+--- /dev/null
++++ b/chat/atelier.h
+@@ -0,0 +1,9 @@
++// (Ruru atelier) A small server on port 8081: a program on the PC writes the console's GPU memory, runs its own compute
++// programs there, reads the results and puts pictures in the chat's prompt. Only with the key in /data/ruru/cle.txt.
++#ifndef CHAT_ATELIER_H
++#define CHAT_ATELIER_H
++#include "engine.h"
++int atelier_start(Engine* e, uint64_t base, uint64_t size);   // after api_enable(1), which starts the network
++int atelier_tick(void);   // the main loop: runs what the server's thread has waiting; 1 if there was something
++const char* atelier_exec(void);   // the program to start in this one's place, or NULL
++#endif
+diff --git a/chat/engine.c b/chat/engine.c
+index ad470bd..fc15b3c 100644
+--- a/chat/engine.c
++++ b/chat/engine.c
+@@ -835,7 +835,9 @@ layout:;   // (again from here with 16K when 32K leaves too little)
+ #include "engine_rows.inc"   // the 9B's resident embedding rows (with a second block)
+ 
+ // Dequantized embedding row of token `tok` ("q4row": nibbles as q4, then fp16 scales) into dst.
++static int image_row(Engine* e, uint32_t tok, float* dst);   // (engine_atelier.inc)
+ static int fetch_row(Engine* e, uint32_t tok, float* dst) {
++    if (tok & IMG_TOK) return image_row(e, tok, dst);
+     if (e->t27) return t27_fetch_row(e, tok, dst);
+     const Tensor* t = &e->t[0];
+     uint32_t cols = t->cols, rb = cols / 2 + cols / 16, slot = tok & (ROW_CACHE - 1);
+@@ -1760,6 +1762,8 @@ int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float tempera
+     return 0;
+ }
+ 
++#include "engine_atelier.inc"
++
+ // ---- the API's logprobs (engine.h) ---------------------------------------------------------------------------------
+ // The rows of the last draw are in GPU memory, which the CPU reads uncached: a 9B row (248070 logits, ~1 MiB) read
+ // from there cost ~25 ms a token on the console, the whole price of logprobs. So the GPU copies them (copy_f32, in a
+diff --git a/chat/engine.h b/chat/engine.h
+index ca48e72..1464609 100644
+--- a/chat/engine.h
++++ b/chat/engine.h
+@@ -574,4 +574,13 @@ int t3_reload(Engine* e);
+ int spec_kmax(int k);
+ float spec_theta(float theta);   // the draft's stop threshold (theta < 0 keeps it); returns the old one
+ 
++// (atelier, engine_atelier.inc) raw GPU access and pictures in the prompt
++#define IMG_TOK 0x40000000u   // | the picture's number (14 bits) << 16 | its token's index
++int engine_bare(Engine* e);
++uint64_t engine_take(Engine* e, uint64_t size);
++int engine_run_words(Engine* e, const uint32_t* w, uint32_t n);
++void engine_image_set(uint32_t number, uint64_t rows, uint32_t h, uint32_t w);
++int engine_image_size(uint32_t number);
++void engine_image_rope(Engine* e, const uint32_t* ids, uint32_t n, uint32_t after);
++
+ #endif
+diff --git a/chat/engine_atelier.inc b/chat/engine_atelier.inc
+new file mode 100644
+index 0000000..f2bb5cb
+--- /dev/null
++++ b/chat/engine_atelier.inc
+@@ -0,0 +1,94 @@
++// (Ruru atelier) Raw GPU access for programs written on the PC, and pictures in a prompt. Included by engine.c.
++
++// The engine's GPU side without any model: all the memory is free for the caller's programs.
++int engine_bare(Engine* e) {
++    memset(e, 0, sizeof(*e));
++    e->tsc_freq = sceKernelGetTscFrequency();
++    if (reserve_garlic(e)) {
++        fail(e, "could not reserve GPU memory");
++        return -1;
++    }
++    e->dcb = (uint32_t*)(uintptr_t)gpu_alloc(e, DCB_BYTES);
++    e->dcb_cap = DCB_BYTES / 4;
++    e->kargs = (uint8_t*)(uintptr_t)gpu_alloc(e, KARGS_BYTES);
++    e->kargs_cap = KARGS_BYTES;
++    e->label = (volatile uint32_t*)(uintptr_t)gpu_alloc(e, 256);
++    e->stamps = (volatile uint64_t*)(uintptr_t)gpu_alloc(e, 256);
++    uint32_t* init = (uint32_t*)(uintptr_t)gpu_alloc(e, 1024);
++    sceGnmDrawInitDefaultHardwareState350(init, 256);
++    memcpy(e->init_state, init, sizeof(e->init_state));
++    return 0;
++}
++
++uint64_t engine_take(Engine* e, uint64_t size) { return gpu_alloc(e, size); }
++
++// One submission of the caller's own command words (dispatches with their barriers).
++int engine_run_words(Engine* e, const uint32_t* w, uint32_t n) {
++    if (n > e->dcb_cap - 1024) {
++        fail(e, "command words: %u, too many", n);
++        return -1;
++    }
++    begin(e);
++    memcpy(e->dcb + e->ndw, w, (size_t)n * 4);
++    e->ndw += n;
++    return submit(e);
++}
++
++// ---- pictures ------------------------------------------------------------------------------------------------------
++// A picture's place in the prompt is held by ids of its own, IMG_TOK | number << 16 | index: fetch_row() takes their
++// rows from the picture's embeddings, and two pictures never have the same ids (the kept states compare ids).
++static struct { uint32_t number, h, w; uint64_t rows; } imgs[16];
++static uint32_t rope_dirty;   // table rows [0, rope_dirty) may differ from plain text's
++
++void engine_image_set(uint32_t number, uint64_t rows, uint32_t h, uint32_t w) {
++    uint32_t s = number & 15;
++    imgs[s].number = number, imgs[s].h = h, imgs[s].w = w, imgs[s].rows = rows;
++}
++
++int engine_image_size(uint32_t number) {
++    uint32_t s = number & 15;
++    return imgs[s].rows && imgs[s].number == number ? (int)(imgs[s].h * imgs[s].w) : 0;
++}
++
++static int image_row(Engine* e, uint32_t tok, float* dst) {
++    uint32_t number = tok >> 16 & 0x3FFF, s = number & 15, at = tok & 0xFFFF;
++    if ((int)at >= engine_image_size(number)) {
++        fail(e, "picture %u is gone", number);
++        return -1;
++    }
++    memcpy(dst, (const float*)(uintptr_t)imgs[s].rows + (size_t)at * e->hidden, (size_t)e->hidden * 4);
++    return 0;
++}
++
++// Qwen3.5's positions in the RoPE table, whose row i is token i's: a text token has the same time, height and width;
++// a picture's tokens keep one time and count rows and columns, and the text goes on after the larger of the two.
++// The 32 frequencies take turns: time, height, width (11, 11 and 10 of them). `after`: rows past the prompt to write.
++void engine_image_rope(Engine* e, const uint32_t* ids, uint32_t n, uint32_t after) {
++    uint32_t half = e->rope_dim / 2, any = 0, p = 0, end = n + after < e->max_seq ? n + after : e->max_seq;
++    for (uint32_t i = 0; i < n; i++) any |= ids[i] & IMG_TOK;
++    if (!any) end = rope_dirty;
++    if (!e->rope || !end) return;
++    if (end < rope_dirty) end = rope_dirty;
++    double f[64];
++    for (uint32_t k = 0; k < half; k++) f[k] = pow((double)e->rope_theta, -2.0 * k / e->rope_dim);
++    float* rope = (float*)(uintptr_t)e->rope;
++    for (uint32_t i = 0; i < end; i++) {
++        uint32_t x[3] = {p, p, p};
++        int in = 0;
++        if (any && i < n && ids[i] & IMG_TOK) {
++            uint32_t s = ids[i] >> 16 & 15, at = ids[i] & 0xFFFF, w = imgs[s].w ? imgs[s].w : 1;
++            x[1] = p + at / w, x[2] = p + at % w;
++            in = 1;
++            if (at + 1 == imgs[s].h * w) p += imgs[s].h > w ? imgs[s].h : w;   // (its last token)
++        }
++        if (!in) p++;
++        float row[128];
++        for (uint32_t k = 0; k < half; k++) {
++            double a = x[k % 3] * f[k];
++            row[k] = (float)cos(a), row[half + k] = (float)sin(a);
++        }
++        memcpy(rope + (size_t)i * e->rope_dim, row, (size_t)e->rope_dim * 4);
++    }
++    __asm__ volatile("sfence" ::: "memory");
++    rope_dirty = any ? end : 0;
++}
+diff --git a/chat/main.c b/chat/main.c
+index 085858a..c3f5fae 100644
+--- a/chat/main.c
++++ b/chat/main.c
+@@ -2946,6 +2946,46 @@ static void app_quit(void) {
+     }
+ }
+ 
++#ifdef RURU_ATELIER
++#include "atelier.h"
++static void atelier_poll(int turns) {   // the PC's programs, while they come close together
++    for (int idle = 0; idle < turns; idle++) {
++        if (atelier_tick()) {
++            if (api_waiting()) return;   // (the PC's programs, one after the other, would keep a question waiting for ever)
++            idle = 0;
++        }
++        if (atelier_exec()) {
++            say("atelier: starting %s", atelier_exec());
++            ext_try_end();
++            ext_block_close();
++            int r = sceSystemServiceLoadExec(atelier_exec(), NULL);
++            say("atelier: it did not start (0x%08x)", (unsigned)r);
++            show_error("The program did not start: close the app and open it again.");
++        }
++        sceKernelUsleep(300);
++    }
++}
++
++static void atelier_gpu(void) {
++    eng_margin_mb = 64 - ui_screen_pool_mb();
++    if (engine_bare(&eng)) show_error(eng.error);
++    api_enable(1);
++    uint64_t left = (eng.mem_size - eng.next - 512) & ~0xFFFFull;
++    atelier_start(&eng, engine_take(&eng, left), left);
++    static char line[96];
++    snprintf(line, sizeof(line), "GPU workshop: %u MiB free", (unsigned)(left >> 20));
++    for (;;) {
++        loading(line, 1.0f, NULL);
++        atelier_poll(200);
++        ApiJob* j = api_take();
++        if (j) {
++            api_error(j->fd, "HTTP/1.1 503 Service Unavailable", "GPU workshop mode: no language model.", "server_error", NULL);
++            api_done(j);
++        }
++    }
++}
++#endif
++
+ int main(void) {
+     __libc.threads_minus_1 = 1;
+ #if !defined(GARLIC_4B) && !defined(GARLIC_27B)
+@@ -3052,7 +3092,17 @@ int main(void) {
+ #if !defined(GARLIC_4B) && !defined(GARLIC_27B)
+     if (dual && (dual_failed || !dual_get())) dual_first(dual_failed);   // (the first time, or a 27B that did not start)
+ #endif
++#ifdef RURU_ATELIER
++    {
++        size_t ms = 0;
++        char* m = (char*)read_all("/data/ruru/mode.txt", &ms);
++        if (m && ms >= 3 && !memcmp(m, "gpu", 3)) atelier_gpu();   // (no model: does not come back)
++        free(m);
++    }
++    eng_model_dir = "/data/ruru/poids";
++#else
+     model_choose();   // (only if the models folder has another model for it)
++#endif
+     loading((void*)tr(S_PREPARING), 0.0f, NULL);
+     size_t tsize;
+     uint8_t* tdata = read_all(ASSETS "/tokenizer.bin", &tsize);
+@@ -3087,7 +3137,11 @@ int main(void) {
+ #endif
+     {   // /data/garlic_ctx.txt = 16384: the 16K context of 1.21 (a test aid)
+         size_t cs;
++#ifdef RURU_ATELIER
++        char* c = (char*)read_all("/data/ruru/contexte.txt", &cs);   // (32768: ~270 MiB more for the PC's programs)
++#else
+         char* c = (char*)read_all("/data/garlic_ctx.txt", &cs);
++#endif
+         if (c && cs) {
+             char b[16] = {0};
+             memcpy(b, c, cs < 15 ? cs : 15);
+@@ -3109,6 +3163,14 @@ int main(void) {
+         eng.whole && eng.blk2 ? "dictation on demand (it takes memory the model lends while the user dictates)"
+                               : "no dictation (on demand it takes the whole model in its two blocks)",
+         spec_active(&eng) ? "on" : "off", (unsigned)((eng.mem_size - eng.next) >> 20));
++#else
++#ifdef RURU_ATELIER   // no voice: its memory is the API's kept state, and the rest is for the PC's programs
++    {
++        uint64_t st = (engine_state_size(&eng) + 255) & ~255ull;
++        eng.asr.ws_begin = engine_take(&eng, st);
++        eng.asr.ws_end = eng.asr.ws_begin ? eng.asr.ws_begin + st : 0;
++        eng_model_dir = NULL;
++    }
+ #else
+     if (t3_init(&eng, ASSETS) == 0) {   // text to speech, first half (Chatterbox T3)
+         say("T3 ready; GPU memory used %u of %u MiB", (unsigned)(eng.next >> 20),
+@@ -3119,17 +3181,18 @@ int main(void) {
+     loading((void*)tr(S_LOADING_VOICE), 0.99f, NULL);
+     asr_started = asr_lang_code();   // (Settings > App: the dictation's language, applied at start)
+     asr_start(asr_started);
++#endif
+ #endif
+     size_t flex0 = 0;   // system memory left (the 9B's dictation weights live there; Python borrows them)
+     ((int32_t(*)(size_t*))sceKernelAvailableFlexibleMemorySize)(&flex0);
+     say("GPU memory used: %u of %u MiB; system RAM free: %u MiB", (unsigned)(eng.next >> 20),
+         (unsigned)((eng.mem_size + eng.mem_msad) >> 20), (unsigned)(flex0 >> 20));
+-#if defined(GARLIC_SPEC) && !defined(GARLIC_27B)   // (the 27B's head came with the model: the line above)
++#if defined(GARLIC_SPEC) && !defined(GARLIC_27B) && !defined(RURU_ATELIER)   // (the 27B's head came with the model: the line above)
+     if (spec_init(&eng, eng_assets) == 0) spec_lend();   // (before the start-up tests: they use it)
+     else say("spec: no MTP head (mtp.idx, the q4s model or a kernel missing)");
+ #endif
+     kv_split_test();
+-#ifndef GARLIC_27B
++#if !defined(GARLIC_27B) && !defined(RURU_ATELIER)
+     tts_boot();
+ #endif
+     size_t flex1 = 0;
+@@ -3144,7 +3207,17 @@ int main(void) {
+         api_set_other(DUAL_SELF == 27 ? DUAL_NAME_9B : DUAL_NAME_27B, DUAL_SELF == 27 ? "9b" : "27b",
+                       DUAL_SELF == 27 ? "27b" : "9b", DUAL_SWITCH_SECS);
+ #endif
++#ifdef RURU_ATELIER
++    api_conv_slots = 0;   // (nothing of a conversation stays on the disk)
++    api_enable(1);
++    api_label();
++    {
++        uint64_t left = (eng.mem_size - eng.next - 512) & ~0xFFFFull;
++        atelier_start(&eng, engine_take(&eng, left), left);
++    }
++#else
+     api_config();   // the OpenAI-compatible API (api.h), if it was left on; its jobs run in the loop below
++#endif
+ #ifndef GARLIC_27B
+     conv_config();
+     conv_test();   // (a test aid: only with /data/garlic_convtest.txt)
+@@ -3178,6 +3251,9 @@ int main(void) {
+     uint32_t prev = 0;
+     int scroll_held = 0;
+     for (;;) {
++#ifdef RURU_ATELIER
++        if (!generating) atelier_poll(20);
++#endif
+         api_console_busy(generating);   // (for GET /health; the modes below that keep the model say so before)
+ #ifndef GARLIC_4B
+         if (dual && !generating && !in_voice_mode && api_switch_wanted()) dual_switch_api();
+diff --git a/shaders/commun_ruru.cl b/shaders/commun_ruru.cl
+new file mode 100644
+index 0000000..3be5fa3
+--- /dev/null
++++ b/shaders/commun_ruru.cl
+@@ -0,0 +1,18 @@
++// (Ruru) What every engine of the workshop shares.
++#include "common.h"
++
++// One word per block of 64 KiB: sum of word[i] * (odd number of i). Any single changed word changes it.
++kernel __attribute__((reqd_work_group_size(256, 1, 1)))
++void empreinte(global const uint* restrict d, global uint* restrict r) {
++    local uint red[256];
++    uint t = LID, s = 0;
++    global const uint* b = d + (ulong)GID * 16384;
++    for (uint i = t; i < 16384; i += 256) s += b[i] * (i * 0x9E3779B2u + 1);
++    red[t] = s;
++    BARRIER();
++    for (uint k = 128; k > 0; k >>= 1) {
++        if (t < k) red[t] += red[t + k];
++        BARRIER();
++    }
++    if (t == 0) r[GID] = red[0];
++}
+diff --git a/shaders/conv.cl b/shaders/conv.cl
+new file mode 100644
+index 0000000..1be3b44
+--- /dev/null
++++ b/shaders/conv.cl
+@@ -0,0 +1,57 @@
++// (Ruru) Convolutional networks: 3 x 3 convolutions over [height][width][channels] fp32 images with a zero border.
++#include "common.h"
++#define PX 8
++#define UNROLL _Pragma("unroll")
++
++// Y = act(W * X + b). A wave: 64 outputs (its lanes) of PX pixels side by side, so that every weight is read once for PX
++// pixels and every input value is a scalar. w [out / 64][dy][in][dx][64]; act: slope for negatives, per output.
++// X has `pad` more pixels on the left and right and a row more above and below: nothing to test at the edges.
++kernel __attribute__((reqd_work_group_size(64, 1, 1)))
++void conv3(global const float* restrict w, global const float* restrict bias, global const float* restrict slope,
++           global const float* restrict X, global float* restrict Y, uint in, uint out, uint lx, uint width, uint height) {
++    uint tiles = out / 64, across = (width + PX - 1) / PX;
++    uint tile = GID % tiles, bx = (GID / tiles) % across, y = GID / tiles / across, o = tile * 64 + LID;
++    if (y >= height) return;
++    float acc[PX];
++    UNROLL for (uint p = 0; p < PX; p++) acc[p] = bias[o];
++    for (uint dy = 0; dy < 3; dy++) {
++        global const float* wd = w + ((ulong)tile * 3 + dy) * in * 3 * 64 + LID;
++        global const float* xd = X + (ulong)(y + dy) * lx * in + (ulong)bx * PX * in;
++        for (uint c = 0; c < in; c++) {
++            float w0 = wd[c * 192], w1 = wd[c * 192 + 64], w2 = wd[c * 192 + 128];
++            float x[PX + 2];
++            UNROLL for (uint p = 0; p < PX + 2; p++) x[p] = xd[p * in + c];
++            UNROLL for (uint p = 0; p < PX; p++) acc[p] += w0 * x[p] + w1 * x[p + 1] + w2 * x[p + 2];
++        }
++    }
++    float s = slope ? slope[o] : 1.0f;
++    UNROLL
++    for (uint p = 0; p < PX; p++)
++        if (bx * PX + p < width) Y[((ulong)(y + 1) * lx + bx * PX + p + 1) * out + o] = acc[p] > 0.0f ? acc[p] : acc[p] * s;
++}
++
++// [h][w][64] (48 used) + the picture itself -> 4 x larger, bytes RGBx. A group per input row, 64 threads.
++kernel __attribute__((reqd_work_group_size(64, 1, 1)))
++void agrandir4(global const float* restrict F, global const float* restrict X, global uint* restrict out, uint lx, uint width) {
++    for (uint i = LID; i < width * 16; i += 64) {
++        uint x = i / 16, k = i % 16;                                  // k: the 4 x 4 pixels, row by row
++        ulong at = (ulong)(GID + 1) * lx + x + 1;
++        uint v = 0;
++        for (uint c = 0; c < 3; c++) {
++            float f = F[at * 64 + c * 16 + k] + X[at * 3 + c];
++            v |= (uint)(__builtin_fminf(__builtin_fmaxf(f, 0.0f), 1.0f) * 255.0f + 0.5f) << (8 * c);
++        }
++        out[((ulong)GID * 4 + k / 4) * width * 4 + x * 4 + k % 4] = v;
++    }
++}
++
++// bytes RGB, packed -> fp32 0..1 with the zero border; a group per row
++kernel __attribute__((reqd_work_group_size(64, 1, 1)))
++void poser_rgb(global const uint* restrict in, global float* restrict X, uint lx, uint width) {
++    for (uint i = LID; i < width * 3; i += 64) {
++        uint b = GID * width * 3 + i;
++        X[((ulong)(GID + 1) * lx + 1) * 3 + i] = (float)((in[b / 4] >> (8 * (b % 4))) & 0xFFu) * (1.0f / 255.0f);
++    }
++}
++kernel __attribute__((reqd_work_group_size(64, 1, 1)))
++void zero(global float* p) { UNROLL for (uint i = 0; i < 16; i++) p[(ulong)GID * 1024 + i * 64 + LID] = 0.0f; }
+diff --git a/shaders/vision.cl b/shaders/vision.cl
+new file mode 100644
+index 0000000..07d4e08
+--- /dev/null
++++ b/shaders/vision.cl
+@@ -0,0 +1,217 @@
++// (Ruru) Qwen3.5's picture encoder on the PS4 GPU: 27 blocks of width 1152, 16 heads of 72, then 2 x 2 patches -> one
++// token of 4096. Activations are fp32, row-major [patches][channels]; weights q8 (below; 4 bits
++// cost 31 % of error on the result). Reference on the PC: ruru_atelier/vision_reference.py.
++#include "common.h"
++
++#define NB 8          // rows of X per group in vit_mm; queries per group in vit_attn
++#define HEADS 16
++#define DH 72
++#define W3 3456       // one row of q | k | v
++#define UNROLL _Pragma("unroll")
++#define CH 256        // keys per step of the running softmax
++
++static float gelu_t(float x) {   // x / 2 * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 x^3)))
++    float u = 1.5957691216f * (x + 0.044715f * x * x * x);
++    u = __builtin_fmaxf(__builtin_fminf(u, 60.0f), -60.0f);
++    return x / (1.0f + exp_(-u));
++}
++
++static float gelu_e(float x) {   // the exact one, erf by Abramowitz & Stegun 7.1.26 (1.5e-7)
++    float a = __builtin_fminf(__builtin_fabsf(x) * 0.70710678f, 9.0f), t = 1.0f / (1.0f + 0.3275911f * a);
++    float r = t * (0.254829592f + t * (-0.284496736f + t * (1.421413741f + t * (-1.453152027f + t * 1.061405429f))));
++    float half_tail = 0.5f * r * exp_(-a * a);              // (1 - erf(a)) / 2
++    return x > 0.0f ? x - x * half_tail : x * half_tail;
++}
++
++// Y[r][o] = keep * Y[r][o] + act(sum_c W[o][c] X[r][c] + bias[o]), r < n; act 0 none, 1 gelu (tanh), 2 gelu (erf).
++// Weights: tiles of 64 outputs; in a tile, for each block of 32 inputs, the 64 outputs' 32 bytes (value + 128), and
++// apart the fp16 scales in the same order. 4 waves = a tile x NB rows of X, lane = output, the waves share the blocks.
++kernel __attribute__((reqd_work_group_size(256, 1, 1)))
++void vit_mm(global const uint4v* restrict w, global const half_t* restrict sc, global const float* restrict bias,
++            global const float* restrict X, global float* restrict Y, uint cols, uint rows, uint n, uint ldx, uint ldy,
++            uint act, float keep) {
++    local float part[4][NB][64];
++    uint l = LID & 63, nb = cols / 32, tiles = rows / 64;
++    uint wv = __builtin_amdgcn_readfirstlane(LID >> 6);
++    uint tile = GID % tiles, r0 = (GID / tiles) * NB;
++    uint nv = n - r0 < NB ? n - r0 : NB;
++    ulong tb = (ulong)tile * nb * 64;
++    global const uint4v* wp = w + (tb + l) * 2;
++    global const half_t* sp = sc + tb + l;
++    float acc[NB];
++    UNROLL
++    for (uint v = 0; v < NB; v++) acc[v] = 0.0f;
++    for (uint b = wv; b < nb; b += 4) {
++        float d = (float)sp[(ulong)b * 64], m = -128.0f * d;
++        float wf[32];
++        UNROLL
++        for (uint g = 0; g < 2; g++) {
++            uint4v q = wp[(ulong)b * 128 + g];
++            uint ws[4] = {q.x, q.y, q.z, q.w};
++            UNROLL
++            for (uint k = 0; k < 4; k++) {
++                float* f = wf + 16 * g + 4 * k;
++                f[0] = (float)(ws[k] & 0xFFu) * d + m;
++                f[1] = (float)((ws[k] >> 8) & 0xFFu) * d + m;
++                f[2] = (float)((ws[k] >> 16) & 0xFFu) * d + m;
++                f[3] = (float)(ws[k] >> 24) * d + m;
++            }
++        }
++        UNROLL
++        for (uint v = 0; v < NB; v++) {
++            if (v < nv) {
++                global const float* xb = X + (ulong)(r0 + v) * ldx + b * 32;
++                float s = 0.0f;
++                UNROLL
++                for (uint j = 0; j < 32; j++) s += wf[j] * xb[j];
++                acc[v] += s;
++            }
++        }
++    }
++    UNROLL
++    for (uint v = 0; v < NB; v++) part[wv][v][l] = acc[v];
++    BARRIER();
++    if (wv == 0) {
++        uint o = tile * 64 + l;
++        float bo = bias[o];
++        for (uint v = 0; v < nv; v++) {
++            float r = part[0][v][l] + part[1][v][l] + part[2][v][l] + part[3][v][l] + bo;
++            r = act == 1 ? gelu_t(r) : act == 2 ? gelu_e(r) : r;
++            global float* y = Y + (ulong)(r0 + v) * ldy + o;
++            *y = (keep != 0.0f ? keep * *y : 0.0f) + r;
++        }
++    }
++}
++
++// Y[r] = LayerNorm(X[r]) * w + b (eps 1e-6), a group per row.
++kernel __attribute__((reqd_work_group_size(256, 1, 1)))
++void vit_norm(global const float* X, global const float* w, global const float* b, global float* Y, uint cols) {
++    local float red[256];
++    global const float* x = X + (ulong)GID * cols;
++    float s = 0.0f;
++    for (uint i = LID; i < cols; i += 256) s += x[i];
++    float mean = group_sum(red, s) / (float)cols;
++    float v = 0.0f;
++    for (uint i = LID; i < cols; i += 256) v += (x[i] - mean) * (x[i] - mean);
++    float r = rsq(group_sum(red, v) / (float)cols + 1e-6f);
++    for (uint i = LID; i < cols; i += 256) Y[(ulong)GID * cols + i] = (x[i] - mean) * r * w[i] + b[i];
++}
++
++// q and k of every head turned in place by the patch's row and column: cs [n][72] = 36 cos, then 36 sin.
++// A group per patch, 64 threads: pair t of (head, q or k).
++kernel __attribute__((reqd_work_group_size(64, 1, 1)))
++void vit_rope(global float* restrict QKV, global const float* restrict cs) {
++    global float* x = QKV + (ulong)GID * W3;
++    global const float* c = cs + (ulong)GID * DH;
++    for (uint i = LID; i < 2 * HEADS * 36; i += 64) {
++        uint h = i / 36, t = i % 36, at = h * DH + t;       // heads 0-15: q, 16-31: k
++        float a = x[at], b = x[at + 36], co = c[t], si = c[36 + t];
++        x[at] = a * co - b * si;
++        x[at + 36] = b * co + a * si;
++    }
++}
++
++static float gmax(local float* red, float v) {
++    uint t = LID;
++    red[t] = v;
++    BARRIER();
++    for (uint st = 64; st > 0; st >>= 1) {
++        if (t < st) red[t] = __builtin_fmaxf(red[t], red[t + st]);
++        BARRIER();
++    }
++    float r = red[0];
++    BARRIER();
++    return r;
++}
++
++static float gsum(local float* red, float v) {
++    uint t = LID;
++    red[t] = v;
++    BARRIER();
++    for (uint st = 64; st > 0; st >>= 1) {
++        if (t < st) red[t] += red[t + st];
++        BARRIER();
++    }
++    float r = red[0];
++    BARRIER();
++    return r;
++}
++
++// O[i][h] = softmax(q_i . K / sqrt(72)) V over all n patches. A group (128 threads): NB queries of one head; the keys
++// go by in steps of CH, and what was summed is scaled again whenever a larger score comes (so any n fits in LDS).
++kernel __attribute__((reqd_work_group_size(128, 1, 1)))
++void vit_attn(global const float* restrict QKV, global float* restrict O, uint n) {
++    local float p[NB][CH], q[NB][DH], red[128];
++    uint t = LID, h = GID % HEADS, i0 = (GID / HEADS) * NB, nv = n - i0 < NB ? n - i0 : NB;
++    for (uint i = t; i < NB * DH; i += 128) {
++        uint v = i / DH, d = i % DH;
++        q[v][d] = v < nv ? QKV[(ulong)(i0 + v) * W3 + h * DH + d] * 0.11785113f : 0.0f;
++    }
++    BARRIER();
++    float mx[NB], sum[NB], o[NB];
++    UNROLL
++    for (uint v = 0; v < NB; v++) mx[v] = -1e30f, sum[v] = 0.0f, o[v] = 0.0f;
++    uint dv = t < DH ? t : 0;
++    for (uint j0 = 0; j0 < n; j0 += CH) {
++        float s[2][NB];
++        UNROLL
++        for (uint a = 0; a < 2; a++) {                      // this thread's two keys of the step
++            uint j = j0 + a * 128 + t, in = j < n;
++            global const float* k = QKV + (ulong)(in ? j : 0) * W3 + W3 / 3 + h * DH;
++            UNROLL
++            for (uint v = 0; v < NB; v++) s[a][v] = 0.0f;
++            for (uint d = 0; d < DH; d++) {
++                float kd = k[d];
++                UNROLL
++                for (uint v = 0; v < NB; v++) s[a][v] += q[v][d] * kd;
++            }
++            UNROLL
++            for (uint v = 0; v < NB; v++) s[a][v] = in ? s[a][v] : -1e30f;
++        }
++        UNROLL
++        for (uint v = 0; v < NB; v++) {
++            float m = __builtin_fmaxf(mx[v], gmax(red, __builtin_fmaxf(s[0][v], s[1][v])));
++            float f = exp_(__builtin_fmaxf(mx[v] - m, -80.0f)), e = 0.0f;
++            UNROLL
++            for (uint a = 0; a < 2; a++) {
++                float x = s[a][v] - m;
++                x = x > -80.0f ? exp_(x) : 0.0f;
++                p[v][a * 128 + t] = x;
++                e += x;
++            }
++            sum[v] = sum[v] * f + gsum(red, e);
++            o[v] *= f;
++            mx[v] = m;
++        }
++        uint end = n - j0 < CH ? n - j0 : CH;
++        for (uint c = 0; c < end; c++) {
++            float x = QKV[(ulong)(j0 + c) * W3 + 2 * W3 / 3 + h * DH + dv];
++            UNROLL
++            for (uint v = 0; v < NB; v++) o[v] += p[v][c] * x;
++        }
++        BARRIER();
++    }
++    if (t < DH)
++        UNROLL
++        for (uint v = 0; v < NB; v++)
++            if (v < nv) O[(ulong)(i0 + v) * (W3 / 3) + h * DH + t] = o[v] / sum[v];
++}
++
++// fp16 -> fp32, 256 values a group (what the PC sends)
++kernel __attribute__((reqd_work_group_size(64, 1, 1)))
++void vit_widen(global const half_t* restrict a, global float* restrict b) {
++    for (uint i = LID; i < 256; i += 64) b[(ulong)GID * 256 + i] = (float)a[(ulong)GID * 256 + i];
++}
++
++// bytes of a picture's patches [n][768] -> fp32 in -1..1, 256 values a group
++kernel __attribute__((reqd_work_group_size(64, 1, 1)))
++void vit_octets(global const uint* restrict a, global float* restrict b) {
++    uint w = a[GID * 64 + LID];
++    for (uint i = 0; i < 4; i++) b[(ulong)(GID * 64 + LID) * 4 + i] = (float)((w >> (8 * i)) & 0xFFu) * (1.0f / 127.5f) - 1.0f;
++}
++
++// Y += E, 256 values a group
++kernel __attribute__((reqd_work_group_size(64, 1, 1)))
++void vit_plus(global float* restrict y, global const float* restrict e) {
++    for (uint i = LID; i < 256; i += 64) y[(ulong)GID * 256 + i] += e[(ulong)GID * 256 + i];
++}
+diff --git a/tests/api_host/atelier_test.c b/tests/api_host/atelier_test.c
+new file mode 100644
+index 0000000..8b95b48
+--- /dev/null
++++ b/tests/api_host/atelier_test.c
+@@ -0,0 +1,12 @@
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "../../chat/atelier.h"
++#include <orbis/Net.h>
++#include <orbis/libkernel.h>
++void say(const char* f, ...) { puts(f); fflush(stdout); }
++static Engine e; static uint8_t* mem;
++int engine_run_words(Engine* g, const uint32_t* w, uint32_t n) { for (uint32_t i = 0; i < n; i++) ((uint32_t*)mem)[i] = w[i] + 1; g->last_gpu_seconds = .001; return 0; }
++void engine_image_set(uint32_t n, uint64_t r, uint32_t h, uint32_t w) { printf("image %u %u %u\n", n, h, w); fflush(stdout); }
++int main(void) { mem = (uint8_t*)(((uintptr_t)malloc((8 << 20) + 256) + 255) & ~255ull); e.hidden = 4096; for (int i = 0; i < 256; i++) e.init_state[i] = i;
++    sceNetInit(); atelier_start(&e, (uint64_t)(uintptr_t)mem, 8 << 20); for (;;) { atelier_tick(); sceKernelUsleep(300); } }
+diff --git a/tests/api_host/orbis/libkernel.h b/tests/api_host/orbis/libkernel.h
+index ee6f858..3230177 100644
+--- a/tests/api_host/orbis/libkernel.h
++++ b/tests/api_host/orbis/libkernel.h
+@@ -21,3 +21,5 @@ int scePthreadCreate(OrbisPthread* t, const OrbisPthreadAttr* a, void* (*fn)(voi
+ int sceKernelUsleep(unsigned int usec);
+ 
+ #endif
++
++#define scePthreadDetach(t) 0   /* (Ruru) */
